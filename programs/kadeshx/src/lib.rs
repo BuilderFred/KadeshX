@@ -68,9 +68,26 @@ pub mod kadeshx {
         Ok(())
     }
 
+    /// Emergency pause functionality
+    pub fn set_pause(ctx: Context<SetPause>, paused: bool) -> Result<()> {
+        let vesting = &mut ctx.accounts.vesting_account;
+        // Optimization: only update if state changes
+        if vesting.paused != paused {
+            vesting.paused = paused;
+            emit!(VestingPausedStateChanged {
+                beneficiary: vesting.owner,
+                paused,
+            });
+        }
+        Ok(())
+    }
+
     /// Claims currently vested and available tokens.
     pub fn claim_tokens(ctx: Context<ClaimTokens>) -> Result<()> {
         let vesting_account = &mut ctx.accounts.vesting_account;
+        
+        // Safety: Global pause check
+        require!(!vesting_account.paused, VestingError::ContractPaused);
         
         // Reentrancy protection
         require!(!vesting_account.is_claiming, VestingError::ReentrancyDetected);
@@ -217,6 +234,16 @@ pub struct CreateVesting<'info> {
 }
 
 #[derive(Accounts)]
+pub struct SetPause<'info> {
+    #[account(
+        mut,
+        constraint = vesting_account.owner == authority.key() @ VestingError::Unauthorized
+    )]
+    pub vesting_account: Account<'info, VestingAccount>,
+    pub authority: Signer<'info>,
+}
+
+#[derive(Accounts)]
 pub struct ClaimTokens<'info> {
     #[account(mut)]
     pub beneficiary: Signer<'info>, 
@@ -262,10 +289,11 @@ pub struct VestingAccount {
     pub bump: u8,
     pub is_claiming: bool, 
     pub last_claim_ts: i64, // Track last claim time for throttling
+    pub paused: bool, // Emergency pause state
 }
 
 impl VestingAccount {
-    pub const LEN: usize = 8 + 32 + 32 + 8 + 8 + 8 + 8 + 8 + 8 + 1 + 1 + 8;
+    pub const LEN: usize = 8 + 32 + 32 + 8 + 8 + 8 + 8 + 8 + 8 + 1 + 1 + 8 + 1;
 }
 
 #[event]
@@ -273,6 +301,12 @@ pub struct VestingCreated {
     pub beneficiary: Pubkey,
     pub total_amount: u64,
     pub start_time: i64,
+}
+
+#[event]
+pub struct VestingPausedStateChanged {
+    pub beneficiary: Pubkey,
+    pub paused: bool,
 }
 
 #[event]
@@ -304,4 +338,6 @@ pub enum VestingError {
     ReleaseExceedsTotal,
     #[msg("Claim request too frequent. Minimum interval is 1 hour.")]
     ClaimTooFrequent,
+    #[msg("The vesting contract is currently paused.")]
+    ContractPaused,
 }

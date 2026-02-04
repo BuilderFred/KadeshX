@@ -30,8 +30,10 @@ pub mod kadeshx {
         duration_seconds: i64,
         tge_percentage_bps: u64, // Input is in Basis Points (10000 = 100%)
     ) -> Result<()> {
+        require!(total_amount > 0, VestingError::InvalidAmount);
         require!(tge_percentage_bps <= 10000, VestingError::InvalidTgePercentage);
         require!(duration_seconds > 0, VestingError::InvalidDuration);
+        require!(cliff_seconds >= 0, VestingError::InvalidCliff);
 
         let vesting = &mut ctx.accounts.vesting_account;
         vesting.owner = ctx.accounts.owner.key();
@@ -43,6 +45,7 @@ pub mod kadeshx {
         vesting.duration_seconds = duration_seconds;
         vesting.tge_percentage = tge_percentage_bps;
         vesting.bump = ctx.bumps.vesting_account;
+        vesting.is_claiming = false; // Initialize reentrancy lock
 
         // Transfer tokens to the program vault
         let transfer_accounts = TransferChecked {
@@ -67,12 +70,19 @@ pub mod kadeshx {
     /// Claims currently vested and available tokens.
     pub fn claim_tokens(ctx: Context<ClaimTokens>) -> Result<()> {
         let vesting_account = &mut ctx.accounts.vesting_account;
-        let current_time = Clock::get()?.unix_timestamp;
+        
+        // Reentrancy protection
+        require!(!vesting_account.is_claiming, VestingError::ReentrancyDetected);
+        vesting_account.is_claiming = true;
 
+        let current_time = Clock::get()?.unix_timestamp;
         let vested_amount = calculate_vested_amount(vesting_account, current_time)?;
         let claimable = vested_amount.saturating_sub(vesting_account.released_amount);
 
-        require!(claimable > 0, VestingError::NoTokensToClaim);
+        if claimable == 0 {
+            vesting_account.is_claiming = false;
+            return Err(VestingError::NoTokensToClaim.into());
+        }
 
         let seeds = &[
             b"vesting".as_ref(),
@@ -100,6 +110,8 @@ pub mod kadeshx {
         vesting_account.released_amount = vesting_account.released_amount
             .checked_add(claimable)
             .ok_or(VestingError::MathOverflow)?;
+        
+        vesting_account.is_claiming = false; // Release lock
 
         emit!(TokensClaimed {
             beneficiary: vesting_account.owner,
@@ -232,10 +244,11 @@ pub struct VestingAccount {
     pub duration_seconds: i64,
     pub tge_percentage: u64,
     pub bump: u8,
+    pub is_claiming: bool, // Reentrancy lock state
 }
 
 impl VestingAccount {
-    pub const LEN: usize = 8 + 32 + 32 + 8 + 8 + 8 + 8 + 8 + 8 + 1;
+    pub const LEN: usize = 8 + 32 + 32 + 8 + 8 + 8 + 8 + 8 + 8 + 1 + 1;
 }
 
 #[event]
@@ -258,10 +271,16 @@ pub enum VestingError {
     InvalidTgePercentage,
     #[msg("Vesting duration must be greater than zero.")]
     InvalidDuration,
+    #[msg("Vesting amount must be greater than zero.")]
+    InvalidAmount,
+    #[msg("Cliff duration cannot be negative.")]
+    InvalidCliff,
     #[msg("No tokens are currently available to claim.")]
     NoTokensToClaim,
     #[msg("Signer is not the owner of this vesting schedule.")]
     Unauthorized,
     #[msg("Mathematical overflow occurred during calculation.")]
     MathOverflow,
+    #[msg("Reentrancy detected during token claim.")]
+    ReentrancyDetected,
 }

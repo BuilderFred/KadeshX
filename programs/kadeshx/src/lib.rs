@@ -45,7 +45,8 @@ pub mod kadeshx {
         vesting.duration_seconds = duration_seconds;
         vesting.tge_percentage = tge_percentage_bps;
         vesting.bump = ctx.bumps.vesting_account;
-        vesting.is_claiming = false; // Initialize reentrancy lock
+        vesting.is_claiming = false; 
+        vesting.last_claim_ts = 0;
 
         // Transfer tokens to the program vault
         let transfer_accounts = TransferChecked {
@@ -76,6 +77,13 @@ pub mod kadeshx {
         vesting_account.is_claiming = true;
 
         let current_time = Clock::get()?.unix_timestamp;
+
+        // Anti-Flash Claim: Throttling claims to once per hour to mitigate clock drift exploitation
+        require!(
+            current_time >= vesting_account.last_claim_ts.saturating_add(3600), 
+            VestingError::ClaimTooFrequent
+        );
+
         let vested_amount = calculate_vested_amount(vesting_account, current_time)?;
         let claimable = vested_amount.saturating_sub(vesting_account.released_amount);
 
@@ -83,6 +91,16 @@ pub mod kadeshx {
             vesting_account.is_claiming = false;
             return Err(VestingError::NoTokensToClaim.into());
         }
+
+        // Invariant: Total released cannot exceed total allocated
+        let new_released_amount = vesting_account.released_amount
+            .checked_add(claimable)
+            .ok_or(VestingError::MathOverflow)?;
+        
+        require!(
+            new_released_amount <= vesting_account.total_amount, 
+            VestingError::ReleaseExceedsTotal
+        );
 
         let seeds = &[
             b"vesting".as_ref(),
@@ -107,11 +125,9 @@ pub mod kadeshx {
 
         token_interface::transfer_checked(cpi_ctx, claimable, ctx.accounts.mint.decimals)?;
 
-        vesting_account.released_amount = vesting_account.released_amount
-            .checked_add(claimable)
-            .ok_or(VestingError::MathOverflow)?;
-        
-        vesting_account.is_claiming = false; // Release lock
+        vesting_account.released_amount = new_released_amount;
+        vesting_account.last_claim_ts = current_time;
+        vesting_account.is_claiming = false; 
 
         emit!(TokensClaimed {
             beneficiary: vesting_account.owner,
@@ -244,11 +260,12 @@ pub struct VestingAccount {
     pub duration_seconds: i64,
     pub tge_percentage: u64,
     pub bump: u8,
-    pub is_claiming: bool, // Reentrancy lock state
+    pub is_claiming: bool, 
+    pub last_claim_ts: i64, // Track last claim time for throttling
 }
 
 impl VestingAccount {
-    pub const LEN: usize = 8 + 32 + 32 + 8 + 8 + 8 + 8 + 8 + 8 + 1 + 1;
+    pub const LEN: usize = 8 + 32 + 32 + 8 + 8 + 8 + 8 + 8 + 8 + 1 + 1 + 8;
 }
 
 #[event]
@@ -283,4 +300,8 @@ pub enum VestingError {
     MathOverflow,
     #[msg("Reentrancy detected during token claim.")]
     ReentrancyDetected,
+    #[msg("Vesting invariant violated: Release amount exceeds total allocation.")]
+    ReleaseExceedsTotal,
+    #[msg("Claim request too frequent. Minimum interval is 1 hour.")]
+    ClaimTooFrequent,
 }
